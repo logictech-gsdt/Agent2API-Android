@@ -10,6 +10,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -23,6 +24,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -31,6 +33,9 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import com.agent2api.http.ApiKeyRecord
+import com.agent2api.core.ListMode
+import com.agent2api.core.keyBatchGuardLastActiveKey
+import com.agent2api.data.store.KeyTodayUsage
 import kotlinx.coroutines.launch
 
 private const val DAY_MS = 24L * 60 * 60 * 1000
@@ -47,17 +52,38 @@ private fun usageByKey(logs: List<com.agent2api.data.store.RequestLogEntity>): M
             )
         }
 
+private fun modelScopeLabel(key: ApiKeyRecord): String = when {
+    key.modelListMode == ListMode.Deny -> "禁止所有模型"
+    key.allowedModels.isNotEmpty() -> key.allowedModels.joinToString(", ")
+    key.scopeModels?.isEmpty() == true -> "禁止所有模型"
+    else -> "全部模型"
+}
+
+private fun dimensionSummary(key: ApiKeyRecord): String? {
+    val parts = buildList {
+        if (key.allowedProviders.isNotEmpty()) add("${key.allowedProviders.size} 个 provider")
+        if (key.allowedAccounts.isNotEmpty()) add("${key.allowedAccounts.size} 个账号")
+        if (key.allowedRoutingGroups.isNotEmpty()) add("${key.allowedRoutingGroups.size} 个路由组")
+    }
+    return parts.takeIf { it.isNotEmpty() }?.joinToString(" · ")
+}
+
 @Composable
 fun KeysScreen() {
     val storage = rememberStorage()
     val scope = rememberCoroutineScope()
     var keys by remember { mutableStateOf<List<ApiKeyRecord>>(emptyList()) }
     var keyUsage by remember { mutableStateOf<Map<Long, ModelUsage>>(emptyMap()) }
+    var todayUsage by remember { mutableStateOf<Map<Long, KeyTodayUsage>>(emptyMap()) }
     var lastUsed by remember { mutableStateOf<Map<Long, Long>>(emptyMap()) }
+    var selectedIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
     var version by remember { mutableIntStateOf(0) }
     var creating by remember { mutableStateOf(false) }
+    var batching by remember { mutableStateOf(false) }
     var editing by remember { mutableStateOf<ApiKeyRecord?>(null) }
-    var revealed by remember { mutableStateOf<String?>(null) }
+    var revealed by rememberSaveable { mutableStateOf<String?>(null) }
+    var pendingDelete by remember { mutableStateOf<ApiKeyRecord?>(null) }
+    var pendingDeleteError by remember { mutableStateOf<String?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(version) {
@@ -66,6 +92,8 @@ fun KeysScreen() {
         keys = storage.listApiKeys()
         val logs = storage.recentLogs(200)
         keyUsage = usageByKey(logs)
+        todayUsage = runCatching { storage.apiKeyTodayUsage(keys.map { it.id }) }.getOrElse { emptyMap() }
+        selectedIds = selectedIds.intersect(keys.map { it.id }.toSet())
         lastUsed = logs.filter { it.apiKeyId > 0 }
             .groupBy { it.apiKeyId }
             .mapValues { (_, rows) -> rows.maxOf { it.tsMs } }
@@ -74,8 +102,20 @@ fun KeysScreen() {
     Column(Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
         SectionCard(
             title = "网关 API Key",
-            subtitle = "客户端调用时放在 Authorization: Bearer 或 x-api-key 里",
-            trailing = { OutlinedButton(onClick = { creating = true }) { Text("新建") } },
+            subtitle = if (selectedIds.isEmpty()) {
+                "客户端调用时放在 Authorization: Bearer 或 x-api-key 里"
+            } else {
+                "已选择 ${selectedIds.size} 把 Key"
+            },
+            trailing = {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = { batching = true },
+                        enabled = selectedIds.isNotEmpty(),
+                    ) { Text("批量") }
+                    OutlinedButton(onClick = { creating = true }) { Text("新建") }
+                }
+            },
         ) {
             Text(
                 "Key 只在创建时完整展示一次，之后只保留预览。",
@@ -93,18 +133,25 @@ fun KeysScreen() {
                     subtitle = buildString {
                         append(shortenKey(key.key))
                         append(" · ")
-                        append(
-                            when {
-                                key.scopeModels == null -> "全部模型"
-                                key.scopeModels!!.isEmpty() -> "禁止所有模型"
-                                else -> key.scopeModels!!.joinToString(", ")
-                            },
-                        )
+                        append(modelScopeLabel(key))
                         append(" · ")
                         append(key.expiresAt?.let { "到期 ${formatTimestamp(it)}" } ?: "永不过期")
                     },
                     trailing = { Badge(if (key.enabled) "启用" else "停用", positive = key.enabled) },
                 ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(
+                            checked = key.id in selectedIds,
+                            onCheckedChange = { checked ->
+                                selectedIds = if (checked) selectedIds + key.id else selectedIds - key.id
+                            },
+                        )
+                        Text(
+                            "选择批量",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                     val stats = keyUsage[key.id]
                     if (stats != null) {
                         Text(
@@ -115,6 +162,18 @@ fun KeysScreen() {
                     } else {
                         Text(
                             "近 200 条请求里还没有用这把 Key 的调用",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Text(
+                        "今日：${todayUsage[key.id]?.tokens ?: 0} tokens · ${todayUsage[key.id]?.requests ?: 0} 次",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    dimensionSummary(key)?.let {
+                        Text(
+                            it,
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -139,20 +198,24 @@ fun KeysScreen() {
                             },
                         )
                         TextButton(onClick = { editing = key }) { Text("编辑") }
-                        TextButton(onClick = {
-                            scope.launch {
-                                runCatching { storage.deleteApiKey(key.id) }
-                                    .onSuccess {
-                                        error = null
-                                        version++
-                                    }
-                                    .onFailure { error = "删除失败：${it.message ?: it.javaClass.simpleName}" }
-                            }
-                        }) { Text("删除") }
+                        TextButton(onClick = { pendingDeleteError = null; pendingDelete = key }) { Text("删除") }
                     }
                 }
             }
         }
+    }
+
+    if (batching) {
+        KeysBatchDialog(
+            targets = keys.filter { it.id in selectedIds },
+            storage = storage,
+            onDismiss = { batching = false },
+            onApplied = {
+                batching = false
+                error = null
+                version++
+            },
+        )
     }
 
     if (creating) {
@@ -200,7 +263,12 @@ fun KeysScreen() {
                         storage.updateApiKey(
                             id = key.id,
                             name = name.ifBlank { key.name },
-                            scopeModels = if (models.isEmpty()) null else models,
+                            scopeModels = when {
+                                models.isNotEmpty() -> models
+                                // 保留「禁止所有模型」（scopeModels=空列表）的语义，避免编辑后静默变成全部模型
+                                key.scopeModels?.isEmpty() == true -> emptyList()
+                                else -> null
+                            },
                             expiresAt = expiresAt,
                         )
                     }.onSuccess {
@@ -237,6 +305,47 @@ fun KeysScreen() {
                 }) { Text("复制并关闭") }
             },
             dismissButton = { TextButton(onClick = { revealed = null }) { Text("关闭") } },
+        )
+    }
+
+    pendingDelete?.let { target ->
+        AlertDialog(
+            onDismissRequest = { pendingDelete = null },
+            title = { Text("删除 Key") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "确定删除「${target.name.ifBlank { "未命名 Key" }}」？删除后使用这把 Key 的客户端将无法再调用，且无法恢复。",
+                    )
+                    pendingDeleteError?.let {
+                        Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val guard = keyBatchGuardLastActiveKey(
+                        entries = keys.map(storage::keyScopeEntry),
+                        targetId = target.id.toString(),
+                        action = "删除",
+                        panelAuthEnabled = true,
+                    )
+                    if (guard != null) {
+                        pendingDeleteError = guard
+                        return@TextButton
+                    }
+                    pendingDelete = null
+                    scope.launch {
+                        runCatching { storage.deleteApiKey(target.id) }
+                            .onSuccess {
+                                error = null
+                                version++
+                            }
+                            .onFailure { error = "删除失败：${it.message ?: it.javaClass.simpleName}" }
+                    }
+                }) { Text("删除") }
+            },
+            dismissButton = { TextButton(onClick = { pendingDelete = null }) { Text("取消") } },
         )
     }
 }

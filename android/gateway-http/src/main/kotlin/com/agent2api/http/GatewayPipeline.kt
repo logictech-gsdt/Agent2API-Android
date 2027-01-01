@@ -1,6 +1,7 @@
 package com.agent2api.http
 
 import com.agent2api.core.AccountSelector
+import com.agent2api.core.AccountErrorSemantics
 import com.agent2api.core.GatewayError
 import com.agent2api.core.GatewayJson
 import com.agent2api.core.ResolvedModel
@@ -80,7 +81,10 @@ class GatewayPipeline(private val deps: GatewayDeps, private val config: ServerC
             while (true) {
                 val candidate = selector.candidates(target.provider, target.upstreamModel, excluded, nowMs).firstOrNull()
                 if (candidate == null) {
-                    lastExhausted = exhaustedError(target.provider, attempted = excluded.isNotEmpty(), nowMs = nowMs)
+                    // 与上游一致：已经尝试过账号时保留最后一次上游错误（含其状态/业务码/元数据），
+                    // 不把它替换成合成的 routing_cooldown。未尝试前的全冷却仍走 exhaustedError。
+                    lastExhausted = attemptError
+                        ?: exhaustedError(target.provider, attempted = excluded.isNotEmpty(), nowMs = nowMs)
                     break
                 }
 
@@ -123,8 +127,13 @@ class GatewayPipeline(private val deps: GatewayDeps, private val config: ServerC
                     attemptError = GatewayError(
                         status = upstream.status,
                         message = message,
-                        retryAfterSeconds = upstream.retryAfterSeconds,
-                        upstreamCode = classified.upstreamCode(),
+                        code = upstream.code,
+                        retryAfterSeconds = upstream.retryAfterSeconds ?: classified.retryAfter(),
+                        upstreamCode = classified.upstreamCode() ?: upstream.upstreamCode,
+                        resetAt = upstream.resetAt ?: classified.resetAtForRetry(),
+                        accountSemantic = upstream.accountSemantic
+                            ?: AccountErrorSemantics.fromErrorBody(upstream.body),
+                        credentialScope = upstream.credentialScope,
                     )
 
                     when (classified) {
@@ -178,7 +187,8 @@ class GatewayPipeline(private val deps: GatewayDeps, private val config: ServerC
      *  - 尝试后全部 429 → 429「所有账号均已禁用，无账号可转发：请在账号页启用至少一个账号」；
      *  - 没有任何账号 / 全被禁用 → 503。
      */
-    private fun exhaustedError(provider: String, attempted: Boolean, nowMs: Long): GatewayError {
+    /** 供其它入口（如 Embeddings）复用同一套「账号用尽」文案。 */
+    internal fun exhaustedError(provider: String, attempted: Boolean, nowMs: Long): GatewayError {
         val all = deps.accounts.listAccounts()
         val providerAccounts = all.filter { it.provider.equals(provider, ignoreCase = true) }
         if (providerAccounts.isEmpty()) {
@@ -216,6 +226,11 @@ class GatewayPipeline(private val deps: GatewayDeps, private val config: ServerC
         is UpstreamErrorClass.Fatal -> upstreamCode
         is UpstreamErrorClass.TokenExpired -> null
     }
+
+    private fun UpstreamErrorClass.resetAtForRetry(): Long? = (this as? UpstreamErrorClass.QuotaLimited)?.resetAt
+
+    private fun UpstreamErrorClass.retryAfter(): Long? =
+        (this as? UpstreamErrorClass.QuotaLimited)?.retryAfterSeconds
 
     private fun providerErrorMessage(body: String): String? {
         val root = runCatching { GatewayJson.parseToJsonElement(body) as? JsonObject }.getOrNull() ?: return null

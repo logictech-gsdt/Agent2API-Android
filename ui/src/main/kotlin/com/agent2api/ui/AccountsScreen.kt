@@ -53,6 +53,8 @@ import com.agent2api.service.GatewayRuntime
 import com.agent2api.service.plugin.PluginLoginCoordinator
 import com.agent2api.service.plugin.PluginAccountWriter
 import com.agent2api.service.plugin.PluginManagerInvoker
+import com.agent2api.service.plugin.PluginModelCaptcha
+import com.agent2api.service.plugin.PluginZcodeClaim
 import com.agent2api.service.plugin.PluginSmsLogin
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.Dispatchers
@@ -103,6 +105,21 @@ fun AccountsScreen() {
         pluginProviders
             .filter { "login.sms.v1" in it.capabilities }
             .associate { it.id to it.capabilities.toSet() }
+    }
+    val modelCaptchaProviders = remember(pluginProviders) {
+        pluginProviders
+            .filter { PluginModelCaptcha.CAPABILITY in it.capabilities }
+            .map { it.id }
+            .toSet()
+    }
+    val claimPlanProviders = remember(pluginProviders) {
+        pluginProviders
+            .filter {
+                PluginZcodeClaim.CAPABILITY in it.capabilities &&
+                    PluginZcodeClaim.CAPABILITY_PROOF in it.capabilities
+            }
+            .map { it.id }
+            .toSet()
     }
     val providerIds = remember(configs, pluginProviders) {
         (pluginProviders.map { it.id } + configs.map { it.providerId } + BUILTIN_PROVIDER_ID).distinct()
@@ -185,6 +202,8 @@ fun AccountsScreen() {
                         version++
                     }
                 },
+                showModelCaptcha = account.provider in modelCaptchaProviders,
+                showClaim = account.provider in claimPlanProviders,
             )
         }
     }
@@ -332,6 +351,7 @@ private fun ProviderDialog(
     }
     var protocol by remember { mutableStateOf(config?.settingString("upstreamProtocol") ?: "openai") }
     var enabled by remember { mutableStateOf(config?.enabled ?: true) }
+    val speechProtocol = protocol == "tts" || protocol == "gemini_tts"
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -356,7 +376,12 @@ private fun ProviderDialog(
                 OutlinedTextField(
                     value = baseUrl,
                     onValueChange = { baseUrl = it },
-                    label = { Text("Base URL（留空用 ${OpenAiCompatProvider.DEFAULT_BASE_URL}）") },
+                    label = {
+                        Text(
+                            if (speechProtocol) "Base URL（语音协议必填：TTS 填到 /v1，Gemini 填服务根地址）"
+                            else "Base URL（留空用 ${OpenAiCompatProvider.DEFAULT_BASE_URL}）",
+                        )
+                    },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -404,6 +429,18 @@ private fun ProviderDialog(
                         label = { Text("System One 兼容") },
                     )
                 }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(
+                        selected = protocol == "tts",
+                        onClick = { protocol = "tts" },
+                        label = { Text("TTS 透传") },
+                    )
+                    FilterChip(
+                        selected = protocol == "gemini_tts",
+                        onClick = { protocol = "gemini_tts" },
+                        label = { Text("Gemini TTS") },
+                    )
+                }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("启用")
                     Column(Modifier.weight(1f)) {}
@@ -432,11 +469,15 @@ private fun AccountRow(
     onProbe: suspend () -> com.agent2api.provider.ValidationResult,
     onChat: suspend (String) -> com.agent2api.provider.ValidationResult,
     onDelete: () -> Unit,
+    showModelCaptcha: Boolean = false,
+    showClaim: Boolean = false,
 ) {
     val scope = rememberCoroutineScope()
     var probing by remember { mutableStateOf(false) }
     var probe by remember { mutableStateOf<com.agent2api.provider.ValidationResult?>(null) }
     var chatOpen by remember { mutableStateOf(false) }
+    var captchaOpen by remember { mutableStateOf(false) }
+    var claimOpen by remember { mutableStateOf(false) }
     var quotaRows by remember { mutableStateOf<List<Pair<String, String>>?>(null) }
     var quotaStatus by remember { mutableStateOf<String?>(null) }
     var loadingQuota by remember { mutableStateOf(false) }
@@ -487,6 +528,12 @@ private fun AccountRow(
                         }
                     },
                 ) { Text(if (loadingQuota) "查询中…" else "额度") }
+                if (showModelCaptcha) {
+                    OutlinedButton(onClick = { captchaOpen = true }) { Text("验证码") }
+                }
+                if (showClaim) {
+                    OutlinedButton(onClick = { claimOpen = true }) { Text("领取") }
+                }
             }
             quotaStatus?.let { status ->
                 Text(
@@ -508,6 +555,22 @@ private fun AccountRow(
                     accountName = account.name,
                     onDismiss = { chatOpen = false },
                     onSend = onChat,
+                )
+            }
+            if (captchaOpen) {
+                ModelCaptchaDialog(
+                    providerId = account.provider,
+                    accountId = account.id,
+                    accountName = account.name,
+                    onDismiss = { captchaOpen = false },
+                )
+            }
+            if (claimOpen) {
+                ClaimPlanDialog(
+                    providerId = account.provider,
+                    accountId = account.id,
+                    accountName = account.name,
+                    onDismiss = { claimOpen = false },
                 )
             }
         }

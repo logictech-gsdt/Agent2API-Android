@@ -59,8 +59,14 @@ fun Application.gatewayModule(deps: GatewayDeps, config: ServerConfig) {
 
         // Google Gemini 原生入站（源 api/gemini.rs）：模型发现 + generateContent/countTokens。
         get("/v1beta/models") { gemini.listModels(call) }
-        get("/v1beta/models/{tail...}") { gemini.getModel(call, call.parameters["tail"].orEmpty()) }
-        post("/v1beta/models/{tail...}") { gemini.dispatch(call, call.parameters["tail"].orEmpty()) }
+        // Ktor 3 tailcard 的 `parameters["tail"]` 只返回第一个路径段（getAll 才是完整段列表），
+        // 双前缀 /v1beta/models/models/<id> 必须拼回原始 remainder 再交给 stripModelsPrefix 归一。
+        get("/v1beta/models/{tail...}") {
+            gemini.getModel(call, call.parameters.getAll("tail").orEmpty().joinToString("/"))
+        }
+        post("/v1beta/models/{tail...}") {
+            gemini.dispatch(call, call.parameters.getAll("tail").orEmpty().joinToString("/"))
+        }
 
         // Ollama 兼容探针（源 api/ollama.rs 的只读端点）：非强制鉴权，带 Key 按名单过滤。
         get("/api/version") { ollama.version(call) }
@@ -69,6 +75,11 @@ fun Application.gatewayModule(deps: GatewayDeps, config: ServerConfig) {
         post("/api/show") { ollama.show(call) }
         // Ollama 原生对话：请求转 OpenAI 口径复用主链路，响应回 Ollama 形状（stream 缺省为 true）。
         post("/api/chat") { ollama.chat(call) }
+        // Ollama 单轮补全：同样转 OpenAI Chat 口径后走主链路。
+        post("/api/generate") { ollama.generate(call) }
+        // Ollama 嵌入：转 OpenAI Embeddings 口径后复用嵌入链路，响应回 Ollama 形状。
+        post("/api/embed") { embeddings.ollamaEmbed(call) }
+        post("/api/embeddings") { embeddings.ollamaEmbeddings(call) }
 
         post("/v1/chat/completions") { chats.chat(call, ClientProtocol.CHAT) }
         post("/openai/v1/chat/completions") { chats.chat(call, ClientProtocol.CHAT) }

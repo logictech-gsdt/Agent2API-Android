@@ -5,6 +5,8 @@ import com.agent2api.core.ModelCatalog
 import com.agent2api.core.StatsRecorder
 import com.agent2api.core.AccountStore
 import com.agent2api.core.CooldownStore
+import com.agent2api.core.KeyUsageLimit
+import com.agent2api.core.ListMode
 import com.agent2api.core.ModelCatalogProvider
 import com.agent2api.core.ProviderConfigStore
 import com.agent2api.provider.DefaultProviderRegistry
@@ -18,6 +20,16 @@ data class ApiKeyRecord(
     val key: String,
     /** null = 不限模型；空列表 = 什么都不许；非空 = 白名单。 */
     val scopeModels: List<String>? = null,
+    val allowedProviders: List<String> = emptyList(),
+    val providerListMode: ListMode = ListMode.Allow,
+    val allowedAccounts: List<String> = emptyList(),
+    val accountListMode: ListMode = ListMode.Allow,
+    val allowedRoutingGroups: List<String> = emptyList(),
+    val routingGroupListMode: ListMode = ListMode.Allow,
+    val allowedModels: List<String> = emptyList(),
+    val modelListMode: ListMode = ListMode.Allow,
+    val maxConcurrent: Int? = null,
+    val usageLimit: KeyUsageLimit? = null,
     val enabled: Boolean = true,
     /** 过期时刻（毫秒时间戳）；null = 永不过期。 */
     val expiresAt: Long? = null,
@@ -114,6 +126,10 @@ class GatewayDeps(
     val authenticator: GatewayAuthenticator,
     val clock: () -> Long = System::currentTimeMillis,
     val requestIdGenerator: () -> String = { "a2a_" + java.util.UUID.randomUUID().toString().replace("-", "") },
+    /** 参考图外链下载器；默认走安全下载器（见 [SafeImageDownloader]），测试可替换。 */
+    val imageFetcher: ImageFetcher = SafeImageDownloader(),
+    /** 生成图片转码器（`output_format` / `output_compression` 需要重新编码时使用）；Android 侧由 service 模块注入。 */
+    val imageTranscoder: ImageTranscoder? = null,
 )
 
 /** 源项目 `/v1/models` 的一行（带额外元信息供前端模型管理页使用，对齐源 `models_response`）。 */
